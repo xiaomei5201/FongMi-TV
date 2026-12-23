@@ -2,24 +2,81 @@ name: Sync Fork
 
 on:
   schedule:
-    - cron: '0 0 * * *' # 每天 UTC 0点执行，可改为 '0 8 * * *' (北京时间16点)
-  workflow_dispatch: # 允许手动触发
+    # cron 用 UTC 时间；'17 3 * * *' 对应北京时间 11:17
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      strategy:
+        description: '同步策略：merge 保留本地提交，reset 完全对齐上游（会丢弃本地改动）'
+        type: choice
+        options:
+          - merge
+          - reset
+        default: merge
+
+# 允许工作流用内置令牌推送回本仓库
+permissions:
+  contents: write
+
+# 防止上一次还没跑完又触发一次
+concurrency:
+  group: sync-fork
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: 解析上游仓库与分支
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_REPO=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.parent.full_name // empty')
+          if [ -z "$UPSTREAM_REPO" ]; then
+            echo "当前仓库不是 fork，跳过同步"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          UPSTREAM_BRANCH=$(gh api "repos/${UPSTREAM_REPO}" --jq '.default_branch')
+          echo "upstream_repo=${UPSTREAM_REPO}" >> "$GITHUB_OUTPUT"
+          echo "upstream_branch=${UPSTREAM_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "local_branch=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: 检出自己的 fork
+        if: steps.meta.outputs.skip != 'true'
         uses: actions/checkout@v4
         with:
+          ref: ${{ steps.meta.outputs.local_branch }}
           fetch-depth: 0
-          
-      - name: Sync Fork
+          persist-credentials: true
+
+      - name: 拉取并合并上游更新
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          UPSTREAM_REPO: ${{ steps.meta.outputs.upstream_repo }}
+          UPSTREAM_BRANCH: ${{ steps.meta.outputs.upstream_branch }}
+          LOCAL_BRANCH: ${{ steps.meta.outputs.local_branch }}
+          STRATEGY: ${{ github.event.inputs.strategy || 'merge' }}
         run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream https://github.com/FongMi/TV.git
-          git fetch upstream
-          git checkout main # 替换为你需要同步的分支，如 master
-          git merge upstream/main --no-edit # 自动合并，如有冲突需手动处理
-          git push origin main
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}"
+
+          # 本地已包含上游最新提交则直接结束
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "已是最新，无需同步"
+            exit 0
+          fi
+
+          if [ "$STRATEGY" = "reset" ]; then
+            git reset --hard "upstream/${UPSTREAM_BRANCH}"
+          else
+            git merge --no-edit "upstream/${UPSTREAM_BRANCH}"
+          fi
+
+          git push origin "HEAD:${LOCAL_BRANCH}"
