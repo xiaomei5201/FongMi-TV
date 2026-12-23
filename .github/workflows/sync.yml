@@ -1,0 +1,25 @@
+name: Sync Fork
+
+on:
+  schedule:
+    - cron: '0 0 * * *' # 每天 UTC 0点执行，可改为 '0 8 * * *' (北京时间16点)
+  workflow_dispatch: # 允许手动触发
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          
+      - name: Sync Fork
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/FongMi/TV.git
+          git fetch upstream
+          git checkout main # 替换为你需要同步的分支，如 master
+          git merge upstream/main --no-edit # 自动合并，如有冲突需手动处理
+          git push origin main
